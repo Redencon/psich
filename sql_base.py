@@ -6,7 +6,7 @@ from sqlalchemy import func
 import time
 import datetime as dtt
 import random
-from typing import Final
+from typing import Any, Final, Optional
 from local import UsefulStrings, LocalizedStrings
 from telebot import types
 from telebot import TeleBot as Telebot
@@ -15,6 +15,74 @@ from telebot.apihelper import ApiException, ApiTelegramException
 
 DATE_FORMAT = "%Y-%m-%d"
 MIN_POLL_DISTANCE: Final[int] = 60
+WEEKDAY_NAMES: Final[tuple[str, ...]] = (
+  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+)
+WEEKDAY_SHORT_LOCALIZED: Final[dict[str, tuple[str, ...]]] = {
+  "ru": ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"),
+  "en": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+}
+
+
+def _aggregate_scores(scores: list[int]) -> dict[str, Any]:
+  """Aggregate response scores into count, average, and 0..6 distribution."""
+  distribution: dict[int, int] = {i: 0 for i in range(7)}
+  for score in scores:
+    distribution[score] = distribution.get(score, 0) + 1
+  count = len(scores)
+  return {
+    "response_count": count,
+    "average_score": (sum(scores) / count) if count else None,
+    "distribution": distribution,
+  }
+
+
+def _format_avg_badge(average_score: Optional[float], hearts: list[str]) -> str:
+  """Format an average score with its rounded mood icon."""
+  if average_score is None:
+    return "—"
+  idx = max(0, min(len(hearts) - 1, round(average_score)))
+  return f"{hearts[idx]} {average_score:.2f}"
+
+
+def format_weekday_stats(
+  stats: list[dict[str, Any]],
+  lang: str = "ru",
+  hearts: Optional[list[str]] = None,
+  service_texts: Optional[dict[str, Any]] = None,
+) -> str:
+  """Render per-weekday mood statistics into a user-facing message."""
+  palette = hearts or UsefulStrings.hearts["mood"]
+  labels = WEEKDAY_SHORT_LOCALIZED.get(lang, WEEKDAY_SHORT_LOCALIZED["en"])
+  texts = service_texts or LocalizedStrings().service.get(lang, LocalizedStrings().service["en"])
+  if not any(item["response_count"] > 0 for item in stats):
+    return texts.get("weekday_stats_empty", "No responses recorded yet.")
+  lines = [texts.get("weekday_stats", "Weekday stats:")]
+  for item in stats:
+    label = labels[item["weekday"]]
+    badge = _format_avg_badge(item["average_score"], palette)
+    lines.append(f"{label}: {badge} ({item['response_count']})")
+  return "\n".join(lines)
+
+
+def format_group_stats(
+  stats: list[dict[str, Any]],
+  lang: str = "ru",
+  hearts: Optional[list[str]] = None,
+  service_texts: Optional[dict[str, Any]] = None,
+) -> str:
+  """Render per-group mood statistics into a user-facing message."""
+  palette = hearts or UsefulStrings.hearts["mood"]
+  texts = service_texts or LocalizedStrings().service.get(lang, LocalizedStrings().service["en"])
+  if not stats:
+    return texts.get("group_stats_empty", "No group statistics available.")
+  lines = [texts.get("group_stats", "Group stats:")]
+  for item in stats:
+    badge = _format_avg_badge(item["average_score"], palette)
+    lines.append(
+      f"{item['name']} ({item['tag']}): {badge} ({item['response_count']})"
+    )
+  return "\n".join(lines)
 
 
 class DatabaseManager:
@@ -281,6 +349,35 @@ class DatabaseManager:
       user = self._get_user_by_uid(session, uid)
       user.hearts = "|".join(hearts)
       session.commit()
+
+  def create_group(self, tag: str, name: str, description: str = "") -> Group:
+    """Create a group if it does not already exist and return it."""
+    with Session(self.engine) as session:
+      existing = session.scalars(
+        select(Group).where(Group.tag == tag)
+      ).one_or_none()
+      if existing is not None:
+        session.expunge(existing)
+        return existing
+      group = Group(tag=tag, name=name, description=description)
+      session.add(group)
+      session.commit()
+      session.refresh(group)
+      session.expunge(group)
+      return group
+
+  def get_user_groups(self, uid: int) -> list[Group]:
+    """Return all groups the user belongs to, ordered by tag."""
+    with Session(self.engine) as session:
+      groups = session.scalars(
+        select(Group)
+        .join(association_table, association_table.c.right_id == Group.tag)
+        .where(association_table.c.left_id == uid)
+        .order_by(Group.tag)
+      ).all()
+      for group in groups:
+        session.expunge(group)
+      return list(groups)
 
   def add_user_to_group(self, uid: int, tag: str):
     with Session(self.engine) as session:
@@ -681,3 +778,140 @@ class DatabaseManager:
     t0 = day
     score = self.score_category(*[self.get_day_response(uid, t) for t in (t2, t1, t0)])
     return score
+
+  @staticmethod
+  def _apply_response_filters(
+    stmt,
+    tpe: str,
+    start_date: Optional[str],
+    end_date: Optional[str],
+    uid: Optional[int] = None,
+    group_tag: Optional[str] = None,
+  ):
+    """Apply common response filters to a SQLAlchemy select statement."""
+    stmt = stmt.where(Response.tpe == tpe)
+    if uid is not None:
+      stmt = stmt.where(Response.uid == uid)
+    if start_date is not None:
+      stmt = stmt.where(Response.date >= start_date)
+    if end_date is not None:
+      stmt = stmt.where(Response.date <= end_date)
+    if group_tag is not None:
+      member_subq = (
+        select(association_table.c.left_id)
+        .where(association_table.c.right_id == group_tag)
+      )
+      stmt = stmt.where(Response.uid.in_(member_subq))
+    return stmt
+
+  def get_group_stats(
+    self,
+    tag: Optional[str] = None,
+    tpe: str = "mood",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+  ) -> list[dict[str, Any]]:
+    """Compute response statistics aggregated per group."""
+    with Session(self.engine) as session:
+      group_stmt = select(Group).order_by(Group.tag)
+      if tag is not None:
+        group_stmt = group_stmt.where(Group.tag == tag)
+      groups = session.scalars(group_stmt).all()
+      results: list[dict[str, Any]] = []
+      for group in groups:
+        member_uids = session.scalars(
+          select(association_table.c.left_id)
+          .where(association_table.c.right_id == group.tag)
+        ).all()
+        if member_uids:
+          resp_stmt = self._apply_response_filters(
+            select(Response.uid, Response.score).where(Response.uid.in_(member_uids)),
+            tpe=tpe,
+            start_date=start_date,
+            end_date=end_date,
+          )
+          rows = session.execute(resp_stmt).all()
+        else:
+          rows = []
+        agg = _aggregate_scores([score for _, score in rows])
+        results.append({
+          "tag": group.tag,
+          "name": group.name,
+          "description": group.description,
+          "member_count": len(set(member_uids)),
+          "respondent_count": len({r_uid for r_uid, _ in rows}),
+          **agg,
+        })
+      return results
+
+  def get_weekday_stats(
+    self,
+    uid: Optional[int] = None,
+    tpe: str = "mood",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    group_tag: Optional[str] = None,
+  ) -> list[dict[str, Any]]:
+    """Compute response statistics grouped by weekday (0=Monday..6=Sunday)."""
+    with Session(self.engine) as session:
+      stmt = self._apply_response_filters(
+        select(Response.date, Response.score),
+        tpe=tpe,
+        start_date=start_date,
+        end_date=end_date,
+        uid=uid,
+        group_tag=group_tag,
+      )
+      rows = session.execute(stmt).all()
+    buckets: dict[int, list[int]] = {i: [] for i in range(7)}
+    for date_str, score in rows:
+      weekday = dtt.date.fromisoformat(date_str).weekday()
+      buckets[weekday].append(score)
+    return [
+      {
+        "weekday": weekday,
+        "weekday_name": WEEKDAY_NAMES[weekday],
+        **_aggregate_scores(buckets[weekday]),
+      }
+      for weekday in range(7)
+    ]
+
+  def get_demography_stats(
+    self,
+    demog_key: str,
+    tpe: str = "mood",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    group_tag: Optional[str] = None,
+  ) -> list[dict[str, Any]]:
+    """Compute response statistics grouped by a demographic metadata key."""
+    full_key = demog_key if demog_key.startswith("demog.") else f"demog.{demog_key}"
+    short_key = full_key[len("demog."):]
+    with Session(self.engine) as session:
+      stmt = (
+        select(Meta.value, Response.uid, Response.score)
+        .join(Response, Response.uid == Meta.uid)
+        .where(Meta.key == full_key)
+      )
+      stmt = self._apply_response_filters(
+        stmt,
+        tpe=tpe,
+        start_date=start_date,
+        end_date=end_date,
+        group_tag=group_tag,
+      )
+      rows = session.execute(stmt).all()
+    grouped_scores: dict[str, list[int]] = {}
+    grouped_uids: dict[str, set[int]] = {}
+    for value, r_uid, score in rows:
+      grouped_scores.setdefault(value, []).append(score)
+      grouped_uids.setdefault(value, set()).add(r_uid)
+    return [
+      {
+        "key": short_key,
+        "value": value,
+        "user_count": len(grouped_uids[value]),
+        **_aggregate_scores(grouped_scores[value]),
+      }
+      for value in sorted(grouped_scores)
+    ]

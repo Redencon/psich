@@ -122,6 +122,10 @@ ru:
     new_achievement: 🎉НОВОЕ ДОСТИЖЕНИЕ:🎉 
     stats: Твой текущий успех за месяц 
     stats_next: Другой месяц...
+    weekday_stats: "Статистика по дням недели (среднее и ответы):"
+    weekday_stats_empty: Пока нет ответов для расчёта статистики по дням недели.
+    group_stats: "Статистика по группам:"
+    group_stats_empty: Нет данных по группам.
     new_operator: Добро пожаловать в чат операторов Настеньки! Здесь можно отвечать на сообщения, которые пользователи пишут боту. Для этого надо использовать reply на сообщение, на которое хочется ответить. Наверху каждого сообщения есть уникальный псевдоним пользователя, по которому его можно опознать. Удачи!
     registration_closed: К сожалению, я не могу верифицировать новых пользователей сейчас. Вернитесь позже.
     beta_survey: Я работаю уже больше двух месяцев и каждый день отправляю тебе опросы настроения. Напиши свой отзыв о моей работя прямо тут — что тебе нравится, чего тебе не хватает, что стоило бы убрать из моей работы. Я буду рада любому сообщению, даже простому спасибо. Так я говорю тебе — Спасибо, за участие в раннем тестировании! Я очень благодарная, что ты участвуешь в моих опросах!
@@ -347,6 +351,10 @@ en:
     new_achievement: 🎉NEW ACHIEVEMENT:🎉 
     stats: Your record for this month 
     stats_next: Another month...
+    weekday_stats: "Weekday stats (average and responses):"
+    weekday_stats_empty: No responses yet to compute weekday stats.
+    group_stats: "Group stats:"
+    group_stats_empty: No group statistics available.
     new_operator: Welcome to Nastyenka operators chat! Here we answer to messages users send directly to bot. To answer a message, reply to a desired message from user. Every user has a unique and persistent persona, written at the beginning. Good luck!
     registration_closed: I am unable to verify new users now. Please, come back later.
     delete: |
