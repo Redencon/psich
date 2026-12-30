@@ -138,27 +138,130 @@ def get_demog_data(bot: str = "nastya"):
       ])
   return df
 
+_DEMOG_VALUE_MAP = {
+  "Male": "Мужской",
+  "Female": "Женский",
+  "Another": "Другое",
+  "Другой": "Другое",
+  "18-21": "Не студент",
+  "22-28": "Не студент",
+  "Moscow": "Другое",
+  "Russia": "Другое",
+}
+
+
+def clean_demog_value(v: str) -> str:
+  """Normalize multilingual demographic category labels."""
+  return _DEMOG_VALUE_MAP.get(v, v)
+
+
 def clean_demog_data(df: pd.DataFrame):
-  def value_fix(v: str):
-    if v == "Male":
-      return "Мужской"
-    if v == "Female":
-      return "Женский"
-    if v == "Another":
-      return "Другое"
-    if v == "Другой":
-      return "Другое"
-    if v == "18-21":
-      return "Не студент"
-    if v == "22-28":
-      return "Не студент"
-    if v == "Moscow":
-      return "Другое"
-    if v == "Russia":
-      return "Другое"
-    return v
-  df['value'] = df['value'].apply(value_fix)
+  df['value'] = df['value'].apply(clean_demog_value)
   return df
+
+
+def _drange_bounds(drange: list[str] | None) -> tuple[str | None, str | None]:
+  if not drange:
+    return None, None
+  return min(drange), max(drange)
+
+
+def get_weekday_stats_df(
+  bot: str = "nastya",
+  tpe: str = "mood",
+  drange: list[str] | None = None,
+) -> pd.DataFrame:
+  """Return weekday response statistics as a DataFrame."""
+  start_date, end_date = _drange_bounds(drange)
+  rows = dbms[bot].get_weekday_stats(
+    tpe=tpe, start_date=start_date, end_date=end_date
+  )
+  return pd.DataFrame([
+    {
+      "weekday": r["weekday"],
+      "weekday_name": r["weekday_name"],
+      "response_count": r["response_count"],
+      "average_score": r["average_score"],
+    }
+    for r in rows
+  ])
+
+
+def get_group_stats_df(
+  bot: str = "nastya",
+  tpe: str = "mood",
+  drange: list[str] | None = None,
+) -> pd.DataFrame:
+  """Return per-group response statistics as a DataFrame."""
+  start_date, end_date = _drange_bounds(drange)
+  rows = dbms[bot].get_group_stats(
+    tpe=tpe, start_date=start_date, end_date=end_date
+  )
+  return pd.DataFrame([
+    {
+      "tag": r["tag"],
+      "name": r["name"],
+      "member_count": r["member_count"],
+      "respondent_count": r["respondent_count"],
+      "response_count": r["response_count"],
+      "average_score": r["average_score"],
+    }
+    for r in rows
+  ])
+
+
+def get_demography_stats_df(
+  bot: str = "nastya",
+  demog_key: str = "sex",
+  tpe: str = "mood",
+  drange: list[str] | None = None,
+) -> pd.DataFrame:
+  """Return demographic-group response statistics with normalized labels."""
+  start_date, end_date = _drange_bounds(drange)
+  rows = dbms[bot].get_demography_stats(
+    demog_key, tpe=tpe, start_date=start_date, end_date=end_date
+  )
+  if not rows:
+    return pd.DataFrame(
+      columns=["key", "value", "user_count", "response_count", "average_score"]
+    )
+  merged: dict[str, dict[str, float]] = {}
+  for row in rows:
+    label = clean_demog_value(row["value"])
+    bucket = merged.setdefault(
+      label, {"user_count": 0, "response_count": 0, "score_sum": 0.0}
+    )
+    bucket["user_count"] += row["user_count"]
+    bucket["response_count"] += row["response_count"]
+    if row["average_score"] is not None:
+      bucket["score_sum"] += row["average_score"] * row["response_count"]
+  return pd.DataFrame([
+    {
+      "key": demog_key.removeprefix("demog."),
+      "value": label,
+      "user_count": data["user_count"],
+      "response_count": data["response_count"],
+      "average_score": (
+        data["score_sum"] / data["response_count"]
+        if data["response_count"] > 0
+        else None
+      ),
+    }
+    for label, data in sorted(merged.items())
+  ])
+
+
+def _empty_figure(title: str) -> go.Figure:
+  """Return a placeholder Plotly figure when no data matches the filter."""
+  fig = go.Figure()
+  fig.add_annotation(
+    x=0.5, y=0.5, xref="paper", yref="paper",
+    text="No Data to Display",
+    font=dict(family="sans serif", size=18, color="crimson"),
+    showarrow=False,
+  )
+  fig.update_layout(title=title)
+  return fig
 
 def get_poll_times(bot: str = "nastya", tpe: str = "mood"):
   with Session(dbms[bot].engine) as session:
@@ -263,6 +366,28 @@ app.layout = html.Div([
   html.Div([
     html.Div(dcc.Slider(0.05, 0.8, 0.05, id="lowess-frac", value=0.1), style={'max-width': '500px', 'margin': 'auto'}),
     dcc.Graph(id="lowess-plot")
+  ], style={'padding': 10}),
+  html.Div([
+    html.H2("In-depth answer analysis"),
+    html.Div([
+      html.Div(dcc.Graph(id="weekday-stats-plot"), style={'padding': 10, 'flex': 1}),
+      html.Div(dcc.Graph(id="group-stats-plot"), style={'padding': 10, 'flex': 1}),
+    ], style={'display': 'flex', 'flexDirection': 'row'}),
+    html.Div([
+      html.P("Choose demography dimension"),
+      dcc.Dropdown(
+        [
+          {'label': 'Gender (sex)', 'value': 'sex'},
+          {'label': 'Faculty / group (ps)', 'value': 'ps'},
+          {'label': 'Year / age (year)', 'value': 'year'},
+          {'label': 'Location (loc)', 'value': 'loc'},
+          {'label': 'Place (place)', 'value': 'place'},
+        ],
+        value='sex',
+        id='demog-stats-key',
+      ),
+      dcc.Graph(id="demography-stats-plot"),
+    ], style={'padding': 10}),
   ], style={'padding': 10}),
   html.Footer([
     html.Small("Made by Folegle — MKI-MIPT SC Digital Architect and Analyst")
@@ -389,6 +514,57 @@ def build_today(bot_choice, _):
   )
   fig.update_layout(showlegend=False)
   return fig
+
+
+@callback(
+  Output("weekday-stats-plot", "figure"),
+  Output("group-stats-plot", "figure"),
+  Output("demography-stats-plot", "figure"),
+  Input("bot_choice", "value"),
+  Input("date_range", "start_date"),
+  Input("date_range", "end_date"),
+  Input("demog-stats-key", "value"),
+  Input("interval-refresh", "n_intervals"),
+)
+def build_in_depth_stats(bot_choice, start_date, end_date, demog_key, _):
+  start = date.fromisoformat(start_date)
+  end = date.fromisoformat(end_date)
+  drange = date_range(start, end)
+
+  w_df = get_weekday_stats_df(bot_choice, drange=drange)
+  w_active = w_df.dropna(subset=["average_score"])
+  if len(w_active) == 0:
+    fig_w = _empty_figure("Weekday mood average")
+  else:
+    fig_w = px.bar(
+      w_active, x="weekday_name", y="average_score",
+      hover_data=["response_count"],
+      title="Weekday mood average",
+    )
+
+  g_df = get_group_stats_df(bot_choice, drange=drange)
+  g_active = g_df.dropna(subset=["average_score"]) if len(g_df) > 0 else g_df
+  if len(g_active) == 0:
+    fig_g = _empty_figure("Group mood average")
+  else:
+    fig_g = px.bar(
+      g_active, x="name", y="average_score",
+      hover_data=["tag", "member_count", "response_count"],
+      title="Group mood average",
+    )
+
+  d_df = get_demography_stats_df(bot_choice, demog_key=demog_key or "sex", drange=drange)
+  d_active = d_df.dropna(subset=["average_score"]) if len(d_df) > 0 else d_df
+  if len(d_active) == 0:
+    fig_d = _empty_figure("Demography mood average")
+  else:
+    fig_d = px.bar(
+      d_active, x="value", y="average_score",
+      hover_data=["user_count", "response_count"],
+      title=f"Demography mood average ({demog_key or 'sex'})",
+    )
+
+  return fig_w, fig_g, fig_d
 
 
 # --- [ RUN ] ---

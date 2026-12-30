@@ -17,7 +17,7 @@ from folegle_send_message import send_code
 import random
 import gpt_users
 # import responses
-from sql_base import DatabaseManager
+from sql_base import DatabaseManager, format_group_stats, format_weekday_stats
 from local import LocalizedStrings, UsefulStrings
 from functools import partial
 
@@ -473,6 +473,7 @@ def stats(message: types.Message):
           types.InlineKeyboardButton("◀️", callback_data="SS_-"),
           types.InlineKeyboardButton("❤", callback_data="SS_T"),
           types.InlineKeyboardButton("▶️", callback_data="SS_+"),
+          types.InlineKeyboardButton("📊", callback_data="SS_W"),
         ]
       ]
     ),
@@ -519,6 +520,21 @@ def switch_calendar(call: types.CallbackQuery):
   lang = poll_users.get_lang(call.from_user)
   data = call.data[-1]
   uid = call.from_user.id
+  if data == "W":
+    bot.answer_callback_query(call.id)
+    hearts = poll_users.get_user_hearts(uid)
+    w_stats = poll_users.get_weekday_stats(uid=uid)
+    text = format_weekday_stats(w_stats, lang, hearts, service[lang])
+    user_groups = poll_users.get_user_groups(uid)
+    if user_groups:
+      g_stats = [
+        stat
+        for group in user_groups
+        for stat in poll_users.get_group_stats(tag=group.tag)
+      ]
+      text += "\n\n" + format_group_stats(g_stats, lang, hearts, service[lang])
+    bot.send_message(call.message.chat.id, text)
+    return
   month, year = map(int, call.message.text.split("\n")[0].split()[-1][:-1].split("/"))
   default = call.message.reply_markup.keyboard[0][1].text != "❤"
   if data == "+":
